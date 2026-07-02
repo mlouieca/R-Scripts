@@ -1,0 +1,4 @@
+# Auto-detect text files and keep current Windows line endings reviewable.
+* text=auto
+*.R whitespace=cr-at-eol
+*.pq whitespace=cr-at-eol

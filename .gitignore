@@ -1,0 +1,23 @@
+# R local state
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+.Renviron
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+
+# Generated outputs
+CPS_Output/
+*_Output/
+*.log
+*.tmp
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
