@@ -46,22 +46,13 @@ library(tibble)
 # 2. Configuration
 # ===================================================
 
-# Option A:
-# Paste your personal Census API key below.
-#
-# Do not use the API key contained in the old team
-# documentation. Treat that key as exposed.
-#
-census_api_key <- "1a8e3aa3d88e871469e4ee867856fd6b9dc2a672"
+# Store your personal Census API key outside git, for example as a
+# Windows environment variable named CENSUS_API_KEY.
+census_api_key <- Sys.getenv("CENSUS_API_KEY")
 
-
-# Option B:
-# A more secure approach later is to store the key as a
-# Windows environment variable and use:
-#
-# census_api_key <- Sys.getenv("CENSUS_API_KEY")
-#
-# For now, Option A is simpler while testing.
+if (!nzchar(census_api_key)) {
+  stop("Set CENSUS_API_KEY in your environment before running this script.", call. = FALSE)
+}
 
 
 # Folder where completed CSV files will be saved.

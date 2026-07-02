@@ -8,7 +8,11 @@ library(lubridate)
 # Configuration
 # ---------------------------------------------------
 
-census_api_key <- "1a8e3aa3d88e871469e4ee867856fd6b9dc2a672"
+census_api_key <- Sys.getenv("CENSUS_API_KEY")
+
+if (!nzchar(census_api_key)) {
+  stop("Set CENSUS_API_KEY in your environment before running this script.", call. = FALSE)
+}
 
 # ---------------------------------------------------
 # Download one CPS Basic Monthly file
