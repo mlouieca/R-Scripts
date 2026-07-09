@@ -649,7 +649,7 @@ write_normalized_power_bi_csvs <- function(data, combined_path, readme_path) {
     table_outputs,
     function(source_table, filename, path) {
       normalized |>
-        filter(.data$source_table == source_table) |>
+        filter(.data$source_table == .env$source_table) |>
         write_excel_csv(path, na = "")
     }
   )
