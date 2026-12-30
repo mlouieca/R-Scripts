@@ -50,7 +50,29 @@ library(tibble)
 download_source <- "zip" # zip, api
 
 # Edit these settings, then Source the entire script in RStudio.
-output_folder <- "~/CPS_Output"
+# Resolve the saved script before considering the launching Rscript process.
+cps_script_dir <- function() {
+  for (frame in rev(sys.frames())) {
+    path <- frame[['ofile']]
+    if (is.character(path) && length(path) == 1L && nzchar(path)) {
+      if (!is.null(frame[['owd']])) return(getwd()) # source(..., chdir = TRUE)
+      return(dirname(normalizePath(path, mustWork = TRUE)))
+    }
+  }
+  args <- grep("^--file=", commandArgs(), value = TRUE)
+  if (length(args)) {
+    path <- sub("^--file=", "", args[1])
+    # Rscript on Unix encodes spaces in commandArgs().
+    if (!file.exists(path)) path <- gsub("~+~", " ", path, fixed = TRUE)
+    return(dirname(normalizePath(path, mustWork = TRUE)))
+  }
+  stop("Save and Source the whole CPS script or set CPS_OUTPUT_DIR.")
+}
+
+output_folder <- Sys.getenv("CPS_OUTPUT_DIR")
+if (!nzchar(output_folder)) output_folder <- file.path(cps_script_dir(), "CPS_Output")
+output_folder <- path.expand(output_folder)
+message("CPS output folder: ", output_folder)
 refresh_mode <- "rolling" # rolling, missing, custom, full, local
 refresh_months <- 3L
 custom_start <- "2026-01-01"
