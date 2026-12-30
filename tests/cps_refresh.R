@@ -1,0 +1,84 @@
+options(cps.autorun = FALSE)
+source("cps_monthly_labour_summary_2010_present.R", encoding = "UTF-8")
+root <- tempfile()
+calls <- character()
+revision <- 0
+fixture <- function(d) {
+  calls <<- c(calls, as.character(d))
+  data.frame(ReferenceMonth = d, hryear4 = year(d), hrmonth = month(d),
+             hrhhid = "01", hrhhid2 = "02", pulineno = 1:6,
+             prtage = c(32, 30, 3, 36, 38, 50), pesex = c(1,2,1,1,2,2),
+             pemlr = c(1,3,-1,1,2,1), pwcmpwgt = c(1+revision,rep(1,5)),
+             pepar1 = c(-1,-1,1,-1,-1,-1), pepar2 = c(-1,-1,2,-1,-1,-1))
+}
+run <- function(mode, fetch = fixture, last = "2026-01-01") {
+  calls <<- character()
+  run_cps(root, mode, "2025-09-01", last, 3, "2025-09-01", "2025-09-30",
+          "rds", fetch)
+}
+a <- run("missing")
+stopifnot(length(calls) == 4, nrow(a$summary) == 24, ncol(a$summary) == 16,
+          a$summary$Population[1] == 3, a$younger$Population[1] == 2,
+          a$summary$ParticipationRate[2] == 1, a$summary$UnemploymentRate[2] == 1,
+          read.csv(a$log)$Status[2] == "Not collected")
+b <- run("local")
+stopifnot(!length(calls), identical(a$summary, b$summary))
+run("rolling")
+stopifnot(identical(calls, c("2025-11-01","2025-12-01","2026-01-01")))
+revision <- 1
+z <- run("custom")
+stopifnot(identical(calls, "2025-09-01"), nrow(z$revisions) > 0,
+          all(z$revisions$ReferenceMonth == as.Date("2025-09-01")),
+          0 < length(list.files(file.path(root, "Archive"), recursive = TRUE, pattern = "rds$")))
+run("full")
+stopifnot(length(calls) == 4)
+run("missing")
+stopifnot(!length(calls))
+files <- list.files(file.path(root, "Processed"), full.names = TRUE)
+before <- tools::md5sum(files)
+fails <- function(x) inherits(try(x, silent = TRUE), "try-error")
+stopifnot(fails(run("full", function(d) fixture(d + 1))),
+          fails(run("local", last = "2026-02-01")),
+          fails(run("local", last = "2025-12-01")),
+          identical(before, tools::md5sum(files)))
+run("missing", last = "2026-02-01")
+stopifnot(identical(calls, "2026-02-01"))
+if (requireNamespace("arrow", quietly = TRUE)) {
+  path <- file.path(root, "sample.parquet")
+  x <- fixture(as.Date("2026-01-01"))
+  save_month(x, path, root)
+  check_month(read_month(path), as.Date("2026-01-01"))
+}
+# Test both parent layouts without the network or an API key.
+stopifnot(download_source == "zip")
+line <- strrep(" ", 889)
+substr(line, 1, 21) <- "000000000000123012010"
+substr(line, 71, 75) <- "00123"
+substr(line, 122, 123) <- "35"
+substr(line, 129, 130) <- "02"
+substr(line, 147, 148) <- "03"
+substr(line, 180, 181) <- "01"
+substr(line, 613, 622) <- "0000012345"
+substr(line, 846, 855) <- "0012345678"
+substr(line, 886, 889) <- "0102"
+jan <- as.Date("2010-01-01")
+x <- parse_cps_records(line, jan)
+stopifnot(x$SourceFile == "jan10pub.zip", x$hrhhid == "000000000000123",
+          x$hrhhid2 == "00123", x$prtage == 35, x$pesex == 2, x$pemlr == 1,
+          x$pulineno == 3, x$pwsswgt == 1.2345, x$pwcmpwgt == 1234.5678,
+          x$pepar1 == 1, x$pepar2 == 2,
+          fails(parse_cps_records(substr(line, 1, 888), jan)),
+          fails(parse_cps_records(line, as.Date("2010-02-01"))))
+substr(line, 16, 21) <- "112026"
+nov <- as.Date("2026-11-01")
+stopifnot(parse_cps_records(line, nov)$SourceFile == "nov26pub.zip")
+if (nzchar(Sys.which("zip"))) {
+  txt <- file.path(root, "nov26pub.dat")
+  archive <- file.path(root, "nov26pub.zip")
+  writeLines(rep(line, 50000L), txt)
+  stopifnot(utils::zip(archive, txt, flags = "-jq") == 0L)
+  decoded <- read_cps_zip(archive, nov)
+  stopifnot(nrow(decoded) == 50000L, all(decoded$pepar2 == 2))
+}
+unlink(root, recursive = TRUE)
+message("CPS offline checks passed")
