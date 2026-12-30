@@ -85,7 +85,7 @@ get_cps_month <- function(
 
   # CPS parent-pointer variables changed after 2019.
   #
-  # 2019:
+  # Before 2020:
   #   PELNDAD = father person-line pointer
   #   PELNMOM = mother person-line pointer
   #
@@ -118,18 +118,29 @@ get_cps_month <- function(
     parent_variables
   )
 
-  response <- request(base_url) |>
+  req <- request(base_url) |>
     req_url_query(
       get = paste(requested_variables, collapse = ","),
       key = api_key
     ) |>
-    req_timeout(120) |>
-    req_retry(max_tries = 4, retry_on_failure = TRUE) |>
-    req_perform()
+    req_timeout(120)
+
+  transient <- function(resp) resp_status(resp) %in% c(408, 429, 500, 502, 503, 504)
+  req <- if ("retry_on_failure" %in% names(formals(req_retry))) {
+    req_retry(req, max_tries = 4, is_transient = transient, retry_on_failure = TRUE)
+  } else {
+    req_retry(req, max_tries = 4, is_transient = transient)
+  }
+  response <- req_perform(req)
 
   raw_json <- resp_body_string(response)
 
   raw_data <- fromJSON(raw_json)
+
+  if (!is.matrix(raw_data) || nrow(raw_data) < 2L ||
+      !all(requested_variables %in% toupper(raw_data[1, ]))) {
+    stop("Census returned no records or unexpected columns.")
+  }
 
   cps_data <- as.data.frame(
     raw_data[-1, , drop = FALSE],
@@ -138,7 +149,7 @@ get_cps_month <- function(
 
   names(cps_data) <- tolower(raw_data[1, ])
 
-  # Standardize legacy 2019 parent pointer names to the
+  # Standardize pre-2020 parent pointer names to the
   # modern names used by the rest of the script.
   if (is_legacy_schema) {
     cps_data <- cps_data |>
@@ -294,7 +305,7 @@ summarise_cps_month <- function(cps_data, max_age = 54L) {
   # -------------------------------------------------
   #
   # Age:
-  #   25–54
+  #   25–54 or 25–44
   #
   # Sex:
   #   1 = Men
@@ -539,7 +550,7 @@ read_month <- function(path) {
 }
 
 check_month <- function(x, date) {
-  if (!nrow(x) || !all(c("ReferenceMonth", "hryear4", "hrmonth", "pwcmpwgt",
+  if (!is.data.frame(x) || !nrow(x) || !all(c("ReferenceMonth", "hryear4", "hrmonth", "pwcmpwgt",
                          "hrhhid", "hrhhid2", "pulineno", "prtage", "pesex",
                          "pemlr", "pepar1", "pepar2") %in% names(x)) ||
       !isTRUE(all(x$ReferenceMonth == date & x$hryear4 == year(date) &
@@ -626,8 +637,12 @@ run_cps <- function(root = output_folder, mode = refresh_mode,
     to <- floor_date(as.Date(to), "month")
     stopifnot(first <= from, from <= to, to <= last)
   }
+
   if (mode != "local" && identical(fetch, get_cps_month) && !nzchar(census_api_key)) {
     stop("Set CENSUS_API_KEY or choose local mode.")
+  }
+  if (storage == "parquet" && !requireNamespace("arrow", quietly = TRUE)) {
+    stop("Install arrow or select auto storage.")
   }
   for (folder in c("Raw", "Processed", "Archive", "Logs", "Revisions")) {
     dir.create(file.path(root, folder), recursive = TRUE, showWarnings = FALSE)
@@ -647,7 +662,7 @@ run_cps <- function(root = output_folder, mode = refresh_mode,
     message(key, " (", i, "/", length(dates), ")")
     status <- "Not collected"
     detail <- ""
-    if (!date %in% known_gaps) {
+    if (!(date %in% known_gaps)) {
       results[i] <- list(tryCatch({
         base <- file.path(root, "Raw", key)
         paths <- paste0(base, c(".parquet", ".rds"))
