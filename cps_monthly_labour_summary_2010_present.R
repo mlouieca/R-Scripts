@@ -50,21 +50,19 @@ library(tibble)
 # Windows environment variable named CENSUS_API_KEY.
 census_api_key <- Sys.getenv("CENSUS_API_KEY")
 
-if (!nzchar(census_api_key)) {
-  stop("Set CENSUS_API_KEY in your environment before running this script.", call. = FALSE)
-}
-
-
-# Folder where completed CSV files will be saved.
-#
-# "~" usually means your user home folder.
-# This will typically create a CPS_Output folder in your
-# user directory.
-#
+# Edit these settings, then Source the entire script in RStudio.
 output_folder <- "~/CPS_Output"
+refresh_mode <- "rolling" # rolling, missing, custom, full, local
+refresh_months <- 3L
+custom_start <- "2026-01-01"
+custom_end <- "2026-12-01"
+start_month <- as.Date("2010-01-01")
+end_month <- floor_date(Sys.Date(), "month") %m-% months(1)
+# For offline analysis, set end_month to the last cached month.
+# Install arrow for Parquet. Base R compressed RDS also works without arrow.
+cache_format <- "auto" # auto, parquet, rds
+known_gaps <- as.Date("2025-10-01") # No CPS collection during shutdown.
 
-
-# ===================================================
 # 3. Download one CPS Basic Monthly file
 # ===================================================
 
@@ -72,19 +70,19 @@ get_cps_month <- function(
     reference_month,
     api_key = census_api_key
 ) {
-  
+
   reference_month <- as.Date(reference_month)
-  
+
   year_text <- format(reference_month, "%Y")
-  month_text <- tolower(format(reference_month, "%b"))
-  
+  month_text <- tolower(month.abb[month(reference_month)])
+
   base_url <- paste0(
     "https://api.census.gov/data/",
     year_text,
     "/cps/basic/",
     month_text
   )
-  
+
   # CPS parent-pointer variables changed after 2019.
   #
   # 2019:
@@ -95,7 +93,7 @@ get_cps_month <- function(
   #   PEPAR1 / PEPAR2 = parent person-line pointers
   #
   is_legacy_schema <- year(reference_month) < 2020
-  
+
   core_variables <- c(
     "HRHHID",
     "HRHHID2",
@@ -108,36 +106,38 @@ get_cps_month <- function(
     "PWSSWGT",
     "PWCMPWGT"
   )
-  
+
   parent_variables <- if (is_legacy_schema) {
     c("PELNDAD", "PELNMOM")
   } else {
     c("PEPAR1", "PEPAR2")
   }
-  
+
   requested_variables <- c(
     core_variables,
     parent_variables
   )
-  
+
   response <- request(base_url) |>
     req_url_query(
       get = paste(requested_variables, collapse = ","),
       key = api_key
     ) |>
+    req_timeout(120) |>
+    req_retry(max_tries = 4, retry_on_failure = TRUE) |>
     req_perform()
-  
+
   raw_json <- resp_body_string(response)
-  
+
   raw_data <- fromJSON(raw_json)
-  
+
   cps_data <- as.data.frame(
     raw_data[-1, , drop = FALSE],
     stringsAsFactors = FALSE
   )
-  
+
   names(cps_data) <- tolower(raw_data[1, ])
-  
+
   # Standardize legacy 2019 parent pointer names to the
   # modern names used by the rest of the script.
   if (is_legacy_schema) {
@@ -147,17 +147,17 @@ get_cps_month <- function(
         pepar2 = pelnmom
       )
   }
-  
+
   cps_data <- cps_data |>
     mutate(
       ReferenceMonth = reference_month,
-      
+
       SourceFile = paste0(
         month_text,
         substr(year_text, 3, 4),
         " CPS API"
       ),
-      
+
       across(
         c(
           hryear4,
@@ -173,7 +173,7 @@ get_cps_month <- function(
         ),
         ~ suppressWarnings(as.numeric(.x))
       ),
-      
+
       across(
         c(
           hrhhid,
@@ -198,7 +198,7 @@ get_cps_month <- function(
       pepar1,
       pepar2
     )
-  
+
   return(cps_data)
 }
 
@@ -207,12 +207,12 @@ get_cps_month <- function(
 # 4. Convert one CPS month into six dashboard rows
 # ===================================================
 
-summarise_cps_month <- function(cps_data) {
-  
+summarise_cps_month <- function(cps_data, max_age = 54L) {
+
   # -------------------------------------------------
   # A. Valid person records and household identifiers
   # -------------------------------------------------
-  
+
   persons <- cps_data |>
     filter(
       !is.na(hrhhid),
@@ -227,11 +227,11 @@ summarise_cps_month <- function(cps_data) {
         hrhhid2,
         sep = "_"
       ),
-      
+
       PersonLine = as.numeric(pulineno)
     )
-  
-  
+
+
   # -------------------------------------------------
   # B. Parent flags based on children aged 0–17
   # -------------------------------------------------
@@ -277,18 +277,18 @@ summarise_cps_month <- function(cps_data) {
     ) |>
     summarise(
       HasCoResidentChildUnder18 = TRUE,
-      
+
       HasCoResidentChildAge0to5 = any(
         ChildAge >= 0 &
           ChildAge <= 5
       ),
-      
+
       LinkedChildrenUnder18 = n_distinct(ChildLine),
-      
+
       .groups = "drop"
     )
-  
-  
+
+
   # -------------------------------------------------
   # C. Core-aged adults with usable labour data
   # -------------------------------------------------
@@ -309,12 +309,12 @@ summarise_cps_month <- function(cps_data) {
   core_adults <- persons |>
     filter(
       prtage >= 25,
-      prtage <= 54,
-      
+      prtage <= max_age,
+
       pesex %in% c(1, 2),
-      
+
       pemlr %in% 1:7,
-      
+
       !is.na(pwcmpwgt),
       pwcmpwgt > 0
     ) |>
@@ -332,51 +332,51 @@ summarise_cps_month <- function(cps_data) {
           HasCoResidentChildUnder18,
           FALSE
         ),
-      
+
       HasCoResidentChildAge0to5 =
         coalesce(
           HasCoResidentChildAge0to5,
           FALSE
         ),
-      
+
       LinkedChildrenUnder18 =
         coalesce(
           LinkedChildrenUnder18,
           0
         ),
-      
+
       Sex = case_when(
         pesex == 1 ~ "Men",
         pesex == 2 ~ "Women",
         TRUE ~ NA_character_
       ),
-      
+
       ChildStatus = case_when(
         HasCoResidentChildAge0to5 ~
           "Co-resident child aged 0–5",
-        
+
         !HasCoResidentChildUnder18 ~
           "No co-resident child under 18",
-        
+
         TRUE ~
           "Co-resident child aged 6–17 only"
       ),
-      
+
       # API PWCMPWGT is already in person-weight units.
       LabourForceWeight = pwcmpwgt
     )
-  
-  
+
+
   # -------------------------------------------------
   # D. Create dashboard populations
   # -------------------------------------------------
-  
+
   # Overall benchmark.
   all_core_aged_adults <- core_adults |>
     mutate(
       ChildStatus = "All core-aged adults"
     )
-  
+
   # Two core comparison groups.
   comparison_groups <- core_adults |>
     filter(
@@ -385,7 +385,7 @@ summarise_cps_month <- function(cps_data) {
         "No co-resident child under 18"
       )
     )
-  
+
   dashboard_population <- bind_rows(
     all_core_aged_adults,
     comparison_groups
@@ -396,41 +396,41 @@ summarise_cps_month <- function(cps_data) {
         LabourForceWeight,
         0
       ),
-      
+
       UnemploymentWeight = if_else(
         pemlr %in% c(3, 4),
         LabourForceWeight,
         0
       ),
-      
+
       NILFWeight = if_else(
         pemlr %in% c(5, 6, 7),
         LabourForceWeight,
         0
       ),
-      
+
       SexSort = case_when(
         Sex == "Women" ~ 1,
         Sex == "Men" ~ 2,
         TRUE ~ 99
       ),
-      
+
       ChildStatusSort = case_when(
         ChildStatus == "All core-aged adults" ~ 1,
-        
+
         ChildStatus == "Co-resident child aged 0–5" ~ 2,
-        
+
         ChildStatus == "No co-resident child under 18" ~ 3,
-        
+
         TRUE ~ 99
       )
     )
-  
-  
+
+
   # -------------------------------------------------
   # E. Aggregate to final monthly summary
   # -------------------------------------------------
-  
+
   monthly_summary <- dashboard_population |>
     group_by(
       ReferenceMonth,
@@ -441,58 +441,58 @@ summarise_cps_month <- function(cps_data) {
     ) |>
     summarise(
       UnweightedN = n(),
-      
+
       Population = sum(
         LabourForceWeight,
         na.rm = TRUE
       ),
-      
+
       Employment = sum(
         EmploymentWeight,
         na.rm = TRUE
       ),
-      
+
       Unemployment = sum(
         UnemploymentWeight,
         na.rm = TRUE
       ),
-      
+
       NotInLabourForce = sum(
         NILFWeight,
         na.rm = TRUE
       ),
-      
+
       .groups = "drop"
     ) |>
     mutate(
       LabourForce =
         Employment +
         Unemployment,
-      
+
       EmploymentRate = if_else(
         Population == 0,
         NA_real_,
         Employment / Population
       ),
-      
+
       ParticipationRate = if_else(
         Population == 0,
         NA_real_,
         LabourForce / Population
       ),
-      
+
       UnemploymentRate = if_else(
         LabourForce == 0,
         NA_real_,
         Unemployment / LabourForce
       ),
-      
+
       GroupLabel = paste(
         Sex,
         ChildStatus,
         sep = " — "
       ),
-      
+
       CheckDifference =
         Population -
         Employment -
@@ -522,348 +522,198 @@ summarise_cps_month <- function(cps_data) {
       SexSort,
       ChildStatusSort
     )
-  
+
   return(monthly_summary)
 }
 
 
 # ===================================================
-# 5. Safely process one month
+# 5. Cache and validation
 # ===================================================
 
-process_cps_month_safely <- function(
-    reference_month,
-    api_key = census_api_key
-) {
-  
-  tryCatch(
-    {
-      
-      cps_month <- get_cps_month(
-        reference_month = reference_month,
-        api_key = api_key
-      )
-      
-      monthly_summary <- summarise_cps_month(
-        cps_month
-      )
-      
-      list(
-        Status = "Loaded",
-        ReferenceMonth = as.Date(reference_month),
-        ErrorMessage = NA_character_,
-        Data = monthly_summary
-      )
-    },
-    
-    error = function(e) {
-      
-      list(
-        Status = "Failed",
-        ReferenceMonth = as.Date(reference_month),
-        ErrorMessage = conditionMessage(e),
-        Data = NULL
-      )
+read_month <- function(path) {
+  if (endsWith(path, ".parquet")) {
+    if (!requireNamespace("arrow", quietly = TRUE)) stop("Install arrow to read this cache.")
+    as.data.frame(arrow::read_parquet(path))
+  } else readRDS(path)
+}
+
+check_month <- function(x, date) {
+  if (!nrow(x) || !all(c("ReferenceMonth", "hryear4", "hrmonth", "pwcmpwgt",
+                         "hrhhid", "hrhhid2", "pulineno", "prtage", "pesex",
+                         "pemlr", "pepar1", "pepar2") %in% names(x)) ||
+      !isTRUE(all(x$ReferenceMonth == date & x$hryear4 == year(date) &
+                  x$hrmonth == month(date)))) stop("Missing fields or incorrect survey month.")
+
+  lapply(c(54L, 44L), function(age) {
+    y <- summarise_cps_month(x, age)
+    rates <- as.matrix(y[c("ParticipationRate", "EmploymentRate", "UnemploymentRate")])
+    if (nrow(y) != 6L || !all(table(y$Sex, y$ChildStatus) == 1L) ||
+        !all(is.finite(rates) & rates >= 0 & rates <= 1) ||
+        !all(is.finite(y$Population) & y$Population > 0 &
+             abs(y$CheckDifference) <= 1e-9 * y$Population)) {
+      stop("Failed six-group, rate or population checks.")
     }
-  )
+    y
+  })
 }
 
+# Stage on the same drive. Keep a backup even after a successful replacement.
+replace_checked <- function(tmp, dest, archive) {
+  if (file.exists(dest)) {
+    dir.create(archive, recursive = TRUE, showWarnings = FALSE)
+    backup <- file.path(archive, basename(dest))
+    if (!file.copy(dest, backup)) stop("Could not back up ", dest)
+    if (!file.rename(tmp, dest)) {
+      # Windows may refuse to rename over an existing file.
+      if (!file.remove(dest)) stop("Close any application locking ", dest)
+      if (!file.rename(tmp, dest)) {
+        file.copy(backup, dest)
+        stop("Replacement failed. Backup: ", backup)
+      }
+    }
+  } else if (!file.rename(tmp, dest)) stop("Could not write ", dest)
+}
 
-# ===================================================
-# 6. Build a summary across a range of months
-# ===================================================
-
-build_cps_summary_range <- function(
-    start_month,
-    end_month,
-    api_key = census_api_key
-) {
-  
-  start_month <- floor_date(
-    as.Date(start_month),
-    unit = "month"
-  )
-  
-  end_month <- floor_date(
-    as.Date(end_month),
-    unit = "month"
-  )
-  
-  month_list <- seq(
-    from = start_month,
-    to = end_month,
-    by = "month"
-  )
-  
-  monthly_results <- vector(
-    mode = "list",
-    length = length(month_list)
-  )
-  
-  for (i in seq_along(month_list)) {
-    
-    current_month <- month_list[i]
-    
-    message(
-      "Processing ",
-      format(current_month, "%B %Y"),
-      " (",
-      i,
-      " of ",
-      length(month_list),
-      ")"
-    )
-    
-    monthly_results[[i]] <- process_cps_month_safely(
-      reference_month = current_month,
-      api_key = api_key
-    )
+save_month <- function(x, path, archive) {
+  tmp <- tempfile(tmpdir = dirname(path), fileext = paste0(".", tools::file_ext(path)))
+  on.exit(unlink(tmp))
+  if (endsWith(path, ".parquet")) {
+    arrow::write_parquet(x, tmp, compression = "snappy")
+  } else saveRDS(x, tmp, compress = "gzip")
+  if (!isTRUE(all.equal(x, read_month(tmp), check.attributes = FALSE))) {
+    stop("Cache read-back failed.")
   }
-  
-  
-  # -------------------------------------------------
-  # Create load log
-  # -------------------------------------------------
-  
-  load_log <- tibble(
-    ReferenceMonth = as.Date(
-      vapply(
-        monthly_results,
-        function(x) {
-          as.character(x$ReferenceMonth)
-        },
-        character(1)
-      )
-    ),
-    
-    Status = vapply(
-      monthly_results,
-      function(x) {
-        x$Status
-      },
-      character(1)
-    ),
-    
-    ErrorMessage = vapply(
-      monthly_results,
-      function(x) {
-        if (is.null(x$ErrorMessage)) {
-          NA_character_
+  replace_checked(tmp, path, archive)
+}
+
+# Compare against the last published CSV, even after an interrupted refresh.
+changes <- function(current, path, band) {
+  if (!file.exists(path)) return(tibble())
+  old <- read.csv(path, fileEncoding = "UTF-8", stringsAsFactors = FALSE)
+  old$ReferenceMonth <- as.Date(old$ReferenceMonth)
+  keys <- c("ReferenceMonth", "Sex", "ChildStatus")
+  if (anyDuplicated(old[keys]) || nrow(anti_join(old, current, by = keys))) {
+    stop("Refusing to drop previously published groups or months. Check date settings.")
+  }
+  metrics <- c("UnweightedN", "Population", "LabourForce", "Employment",
+               "Unemployment", "NotInLabourForce", "ParticipationRate",
+               "EmploymentRate", "UnemploymentRate")
+  long <- function(x) {
+    x |> select(all_of(c(keys, metrics))) |>
+      pivot_longer(all_of(metrics), names_to = "Indicator", values_to = "Value")
+  }
+  inner_join(long(old), long(current), by = c(keys, "Indicator"),
+             suffix = c("Before", "After")) |>
+    filter(!near(ValueBefore, ValueAfter, tol = 1e-12 * pmax(1, abs(ValueBefore)))) |>
+    mutate(AgeBand = band, Delta = ValueAfter - ValueBefore,
+           ChangePP = if_else(endsWith(Indicator, "Rate"), 100 * Delta, NA_real_))
+}
+
+# 6. Refresh selected inputs. Always recompute all summaries one month at a time.
+run_cps <- function(root = output_folder, mode = refresh_mode,
+                    first = start_month, last = end_month, window = refresh_months,
+                    from = custom_start, to = custom_end, storage = cache_format,
+                    fetch = get_cps_month) {
+  mode <- match.arg(mode, c("rolling", "missing", "custom", "full", "local"))
+  storage <- match.arg(storage, c("auto", "parquet", "rds"))
+  first <- as.Date(first)
+  last <- as.Date(last)
+  stopifnot(first <= last, day(first) == 1, day(last) == 1,
+            window >= 1, window == as.integer(window))
+  if (mode == "custom") {
+    from <- floor_date(as.Date(from), "month")
+    to <- floor_date(as.Date(to), "month")
+    stopifnot(first <= from, from <= to, to <= last)
+  }
+  if (mode != "local" && identical(fetch, get_cps_month) && !nzchar(census_api_key)) {
+    stop("Set CENSUS_API_KEY or choose local mode.")
+  }
+  for (folder in c("Raw", "Processed", "Archive", "Logs", "Revisions")) {
+    dir.create(file.path(root, folder), recursive = TRUE, showWarnings = FALSE)
+  }
+  lock <- file.path(root, ".refresh-lock")
+  if (!dir.create(lock, showWarnings = FALSE)) stop("Refresh locked. Check for another run.")
+  on.exit(unlink(lock, recursive = TRUE))
+  id <- paste(format(Sys.time(), "%Y%m%d-%H%M%OS6"), Sys.getpid(), sep = "-")
+  archive <- file.path(root, "Archive", id)
+  log_path <- file.path(root, "Logs", paste0(id, ".csv"))
+  dates <- seq(first, last, by = "month")
+  recent <- tail(dates, window)
+  results <- vector("list", length(dates))
+  for (i in seq_along(dates)) {
+    date <- dates[i]
+    key <- format(date, "%Y-%m")
+    message(key, " (", i, "/", length(dates), ")")
+    status <- "Not collected"
+    detail <- ""
+    if (!date %in% known_gaps) {
+      results[i] <- list(tryCatch({
+        base <- file.path(root, "Raw", key)
+        paths <- paste0(base, c(".parquet", ".rds"))
+        existing <- paths[file.exists(paths)]
+        if (length(existing) > 1) stop("Two cache formats found for one month.")
+        download <- mode == "full" || (mode == "rolling" && date %in% recent) ||
+          (mode == "custom" && date >= from && date <= to) || !length(existing)
+        if (mode == "local" && !length(existing)) stop("Month missing from local cache.")
+        if (length(existing)) {
+          path <- existing
         } else {
-          x$ErrorMessage
+          parquet <- storage == "parquet" ||
+            (storage == "auto" && requireNamespace("arrow", quietly = TRUE))
+          path <- paths[if (parquet) 1 else 2]
         }
-      },
-      character(1)
-    )
-  ) |>
-    arrange(ReferenceMonth)
-  
-  
-  # -------------------------------------------------
-  # Combine successful monthly summary tables
-  # -------------------------------------------------
-  
-  successful_summaries <- lapply(
-    monthly_results,
-    function(x) x$Data
-  )
-  
-  successful_summaries <- Filter(
-    Negate(is.null),
-    successful_summaries
-  )
-  
-  if (length(successful_summaries) == 0) {
-    
-    summary_data <- tibble(
-      ReferenceMonth = as.Date(character()),
-      Sex = character(),
-      ChildStatus = character(),
-      GroupLabel = character(),
-      SexSort = numeric(),
-      ChildStatusSort = numeric(),
-      UnweightedN = numeric(),
-      Population = numeric(),
-      Employment = numeric(),
-      Unemployment = numeric(),
-      NotInLabourForce = numeric(),
-      LabourForce = numeric(),
-      EmploymentRate = numeric(),
-      ParticipationRate = numeric(),
-      UnemploymentRate = numeric(),
-      CheckDifference = numeric()
-    )
-    
-  } else {
-    
-    summary_data <- bind_rows(
-      successful_summaries
-    ) |>
-      arrange(
-        ReferenceMonth,
-        SexSort,
-        ChildStatusSort
-      )
+        if (download) {
+          x <- fetch(date)
+          rows <- check_month(x, date)
+          unchanged <- length(existing) && tryCatch(identical(x, read_month(path)),
+                                                     error = function(e) FALSE)
+          if (!unchanged) save_month(x, path, archive)
+          status <- if (unchanged) "Unchanged" else if (length(existing)) "Revised" else "New"
+        } else {
+          rows <- check_month(read_month(path), date)
+          status <- "Cached"
+        }
+        rows
+      }, error = function(e) {
+        status <<- "Failed"
+        msg <- conditionMessage(e)
+        if (nzchar(census_api_key)) msg <- gsub(census_api_key, "[hidden]", msg, fixed = TRUE)
+        detail <<- gsub("https?://[^[:space:]]+", "[URL hidden]", msg)
+        NULL
+      }))
+    }
+    write.table(data.frame(ReferenceMonth = date, Mode = mode, Status = status,
+                           ErrorMessage = detail), log_path, sep = ",", row.names = FALSE,
+                col.names = i == 1, append = i > 1, fileEncoding = "UTF-8")
   }
-  
-  return(
-    list(
-      SummaryData = summary_data,
-      LoadLog = load_log
-    )
-  )
+  required <- !dates %in% known_gaps
+  if (!any(required) || any(vapply(results[required], is.null, logical(1)))) {
+    stop("Incomplete refresh. Dashboard files preserved. See ", log_path)
+  }
+
+  bands <- c("25-54", "25-44")
+  paths <- file.path(root, "Processed", c("CPS_Monthly_Labour_Summary.csv",
+                                         "CPS_Monthly_Labour_Summary_25_44.csv"))
+  data <- lapply(1:2, function(j) bind_rows(lapply(results[required], function(x) x[[j]])))
+  report <- bind_rows(Map(changes, data, paths, bands))
+  if (nrow(report)) {
+    write.csv(report, file.path(root, "Revisions", paste0(id, ".csv")),
+              row.names = FALSE, fileEncoding = "UTF-8")
+  }
+  staged <- paste0(paths, ".", id, ".tmp")
+  on.exit(unlink(staged), add = TRUE)
+  for (j in 1:2) {
+    write.csv(data[[j]], staged[j], row.names = FALSE, fileEncoding = "UTF-8")
+    check <- read.csv(staged[j], fileEncoding = "UTF-8")
+    stopifnot(nrow(check) == 6 * sum(required), identical(names(check), names(data[[j]])))
+  }
+  # Publish the primary dashboard last.
+  for (j in 2:1) replace_checked(staged[j], paths[j], archive)
+  message("Published ", sum(required), " months. Changed values: ", nrow(report),
+          "\nDashboard: ", paths[1], "\nLog: ", log_path)
+  invisible(list(summary = data[[1]], younger = data[[2]], revisions = report, log = log_path))
 }
 
-
-# ===================================================
-# 7. Export completed results
-# ===================================================
-
-export_cps_results <- function(
-    result,
-    output_folder,
-    output_label
-) {
-  
-  if (!dir.exists(output_folder)) {
-    dir.create(
-      output_folder,
-      recursive = TRUE
-    )
-  }
-  
-  summary_file <- file.path(
-    output_folder,
-    paste0(
-      "CPS_Monthly_Labour_Summary_",
-      output_label,
-      ".csv"
-    )
-  )
-  
-  log_file <- file.path(
-    output_folder,
-    paste0(
-      "CPS_Monthly_Labour_Load_Log_",
-      output_label,
-      ".csv"
-    )
-  )
-  
-  write.csv(
-    result$SummaryData,
-    summary_file,
-    row.names = FALSE
-  )
-  
-  write.csv(
-    result$LoadLog,
-    log_file,
-    row.names = FALSE
-  )
-  
-  message(
-    "Summary export: ",
-    summary_file
-  )
-  
-  message(
-    "Load-log export: ",
-    log_file
-  )
-}
-
-
-# ===================================================
-# 8. Validation helper
-# ===================================================
-
-validate_cps_result <- function(result) {
-  
-  summary_data <- result$SummaryData
-  load_log <- result$LoadLog
-  
-  cat("\n==============================\n")
-  cat("CPS SUMMARY VALIDATION\n")
-  cat("==============================\n\n")
-  
-  cat(
-    "Summary rows: ",
-    nrow(summary_data),
-    "\n",
-    sep = ""
-  )
-  
-  cat("\nLoad status:\n")
-  print(table(load_log$Status))
-  
-  cat("\nFailed months, if any:\n")
-  print(
-    load_log |>
-      filter(Status != "Loaded")
-  )
-  
-  cat("\nRows per loaded month:\n")
-  print(
-    summary_data |>
-      count(ReferenceMonth) |>
-      arrange(ReferenceMonth)
-  )
-  
-  if (nrow(summary_data) > 0) {
-    
-    max_check_difference <- max(
-      abs(summary_data$CheckDifference),
-      na.rm = TRUE
-    )
-    
-    cat(
-      "\nMaximum absolute CheckDifference: ",
-      max_check_difference,
-      "\n",
-      sep = ""
-    )
-  }
-}
-# ===================================================
-# 9. Active run block
-# ===================================================
-#
-# Full historical CPS run:
-# January 2010 through the latest completed month.
-#
-# ===================================================
-
-historical_start_month <- as.Date("2010-01-01")
-
-latest_completed_month <- floor_date(
-  Sys.Date(),
-  unit = "month"
-) %m-% months(1)
-
-output_label <- paste0(
-  "2010_to_",
-  format(
-    latest_completed_month,
-    "%Y_%m"
-  )
-)
-
-all_history_result <- build_cps_summary_range(
-  start_month = historical_start_month,
-  end_month = latest_completed_month
-)
-
-validate_cps_result(
-  all_history_result
-)
-
-export_cps_results(
-  result = all_history_result,
-  output_folder = output_folder,
-  output_label = output_label
-)
-
-View(all_history_result$SummaryData)
-
-View(all_history_result$LoadLog)
+# Source in RStudio or run using Rscript. Tests disable this block.
+if (isTRUE(getOption("cps.autorun", TRUE))) all_history_result <- run_cps()

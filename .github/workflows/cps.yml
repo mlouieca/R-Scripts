@@ -1,0 +1,21 @@
+name: CPS offline tests
+on:
+  push:
+    paths:
+      - 'cps_monthly_labour_summary_2010_present.R'
+      - 'tests/cps_refresh.R'
+      - '.github/workflows/cps.yml'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends r-base-core r-cran-httr2 r-cran-jsonlite r-cran-dplyr r-cran-tidyr r-cran-lubridate r-cran-tibble
+          Rscript tests/cps_refresh.R
