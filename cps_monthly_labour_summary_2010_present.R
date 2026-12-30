@@ -788,7 +788,15 @@ run_cps <- function(root = output_folder, mode = refresh_mode,
   }
   lock <- file.path(root, ".refresh-lock")
   if (!dir.create(lock, showWarnings = FALSE)) stop("Refresh locked. Check for another run.")
-  on.exit(unlink(lock, recursive = TRUE))
+  # Release the name first so delayed Windows cleanup cannot block the next run.
+  on.exit({
+    released <- tempfile(".released-", tmpdir = root)
+    if (file.rename(lock, released)) {
+      unlink(released, recursive = TRUE, force = TRUE)
+    } else if (unlink(lock, recursive = TRUE, force = TRUE) != 0L) {
+      warning("Could not release refresh lock at ", lock)
+    }
+  }, add = TRUE)
   id <- paste(format(Sys.time(), "%Y%m%d-%H%M%OS6"), Sys.getpid(), sep = "-")
   archive <- file.path(root, "Archive", id)
   log_path <- file.path(root, "Logs", paste0(id, ".csv"))
