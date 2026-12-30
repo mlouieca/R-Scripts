@@ -46,9 +46,8 @@ library(tibble)
 # 2. Configuration
 # ===================================================
 
-# Store your personal Census API key outside git, for example as a
-# Windows environment variable named CENSUS_API_KEY.
-census_api_key <- Sys.getenv("CENSUS_API_KEY")
+# ZIP uses public Census files with no credentials. Only "api" needs CENSUS_API_KEY.
+download_source <- "zip" # zip, api
 
 # Edit these settings, then Source the entire script in RStudio.
 output_folder <- "~/CPS_Output"
@@ -66,9 +65,88 @@ known_gaps <- as.Date("2025-10-01") # No CPS collection during shutdown.
 # 3. Download one CPS Basic Monthly file
 # ===================================================
 
-get_cps_month <- function(
+# Both sources share the same retry policy for temporary server errors.
+with_cps_retries <- function(req) {
+  transient <- function(resp) resp_status(resp) %in% c(408, 429, 500, 502, 503, 504)
+  if ("retry_on_failure" %in% names(formals(req_retry))) {
+    req_retry(req, max_tries = 4, is_transient = transient, retry_on_failure = TRUE)
+  } else {
+    req_retry(req, max_tries = 4, is_transient = transient)
+  }
+}
+
+# The public ZIP contains one fixed-width text record per survey row.
+# Positions are 1-based. Preserve household IDs as strings, including leading zeros.
+# Layouts: https://www.census.gov/data/datasets/time-series/demo/cps/cps-basic.html
+cps_zip_name <- function(d) {
+  paste0(tolower(month.abb[as.integer(format(d, "%m"))]), format(d, "%y"), "pub.zip")
+}
+
+parse_cps_records <- function(lines, d) {
+  if (!length(lines) || !isTRUE(all(nchar(lines, type = "bytes") >= 889L))) {
+    stop("Empty or truncated CPS records. Check the monthly Census layout.")
+  }
+  number <- function(start, end = start + 1L) {
+    as.numeric(substr(lines, start, end))
+  }
+  # Before 2020 the two parent columns were PELNDAD and PELNMOM.
+  # The same positions now hold PEPAR1 and PEPAR2. Both identify person lines.
+  x <- data.frame(
+    ReferenceMonth = d,
+    SourceFile = cps_zip_name(d),
+    hrhhid = substr(lines, 1, 15),
+    hrhhid2 = substr(lines, 71, 75),
+    hryear4 = number(18, 21),
+    hrmonth = number(16),
+    pulineno = number(147),
+    prtage = number(122),
+    pesex = number(129),
+    pemlr = number(180),
+    # Census stores these two weights with four implied decimal places.
+    pwsswgt = number(613, 622) / 10000,
+    pwcmpwgt = number(846, 855) / 10000,
+    pepar1 = number(886),
+    pepar2 = number(888),
+    stringsAsFactors = FALSE
+  )
+  if (!isTRUE(all(x$hryear4 == as.integer(format(d, "%Y")) &
+                  x$hrmonth == as.integer(format(d, "%m")))) || anyNA(x$pwcmpwgt)) {
+    stop("Unexpected survey date or invalid composite weights in Census ZIP.")
+  }
+  x
+}
+
+read_cps_zip <- function(path, d) {
+  entries <- utils::unzip(path, list = TRUE)
+  # Reject HTML responses, tiny files and ambiguous archives. Read in place.
+  index <- which(entries$Length >= 50000 * 889)
+  if (length(index) != 1L) stop("Expected one full monthly survey in the Census ZIP.")
+  conn <- unz(path, entries$Name[index], open = "rb")
+  on.exit(close(conn))
+  lines <- readLines(conn, warn = FALSE)
+  bytes <- sum(nchar(lines, type = "bytes"))
+  separators <- entries$Length[index] - bytes
+  if (length(lines) < 50000L || separators < length(lines) - 1L ||
+      separators > 2 * length(lines)) stop("Incomplete Census ZIP. Retry this month.")
+  parse_cps_records(lines, d)
+}
+
+get_cps_zip <- function(reference_month) {
+  d <- as.Date(reference_month)
+  url <- paste0("https://www2.census.gov/programs-surveys/cps/datasets/",
+                format(d, "%Y"), "/basic/", cps_zip_name(d))
+  archive <- tempfile(fileext = ".zip")
+  on.exit(unlink(archive))
+  request(url) |>
+    req_timeout(180) |>
+    with_cps_retries() |>
+    req_perform(path = archive)
+  read_cps_zip(archive, d)
+}
+
+get_cps_api <- function(
     reference_month,
-    api_key = census_api_key
+    api_key = Sys.getenv("CENSUS_API_KEY")
 ) {
 
   reference_month <- as.Date(reference_month)
@@ -125,16 +203,13 @@ get_cps_month <- function(
     ) |>
     req_timeout(120)
 
-  transient <- function(resp) resp_status(resp) %in% c(408, 429, 500, 502, 503, 504)
-  req <- if ("retry_on_failure" %in% names(formals(req_retry))) {
-    req_retry(req, max_tries = 4, is_transient = transient, retry_on_failure = TRUE)
-  } else {
-    req_retry(req, max_tries = 4, is_transient = transient)
-  }
-  response <- req_perform(req)
+  response <- req_perform(with_cps_retries(req))
 
   raw_json <- resp_body_string(response)
 
+  if (grepl("^[[:space:]]*<", raw_json)) {
+    stop("Census API returned HTML. Check the API key or set download_source to zip.")
+  }
   raw_data <- fromJSON(raw_json)
 
   if (!is.matrix(raw_data) || nrow(raw_data) < 2L ||
@@ -625,7 +700,10 @@ changes <- function(current, path, band) {
 run_cps <- function(root = output_folder, mode = refresh_mode,
                     first = start_month, last = end_month, window = refresh_months,
                     from = custom_start, to = custom_end, storage = cache_format,
-                    fetch = get_cps_month) {
+                    fetch = NULL, source_type = download_source) {
+  source_type <- match.arg(source_type, c("zip", "api"))
+  if (is.null(fetch)) fetch <- switch(source_type, zip = get_cps_zip, api = get_cps_api)
+  census_api_key <- if (identical(fetch, get_cps_api)) Sys.getenv("CENSUS_API_KEY") else ""
   mode <- match.arg(mode, c("rolling", "missing", "custom", "full", "local"))
   storage <- match.arg(storage, c("auto", "parquet", "rds"))
   first <- as.Date(first)
@@ -638,8 +716,8 @@ run_cps <- function(root = output_folder, mode = refresh_mode,
     stopifnot(first <= from, from <= to, to <= last)
   }
 
-  if (mode != "local" && identical(fetch, get_cps_month) && !nzchar(census_api_key)) {
-    stop("Set CENSUS_API_KEY or choose local mode.")
+  if (mode != "local" && identical(fetch, get_cps_api) && !nzchar(census_api_key)) {
+    stop("Set CENSUS_API_KEY or use the default ZIP source.")
   }
   if (storage == "parquet" && !requireNamespace("arrow", quietly = TRUE)) {
     stop("Install arrow or select auto storage.")
@@ -699,6 +777,7 @@ run_cps <- function(root = output_folder, mode = refresh_mode,
       }))
     }
     write.table(data.frame(ReferenceMonth = date, Mode = mode, Status = status,
+                           Source = if (status %in% c("Cached", "Not collected")) status else source_type,
                            ErrorMessage = detail), log_path, sep = ",", row.names = FALSE,
                 col.names = i == 1, append = i > 1, fileEncoding = "UTF-8")
   }

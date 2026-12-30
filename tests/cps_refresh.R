@@ -49,5 +49,36 @@ if (requireNamespace("arrow", quietly = TRUE)) {
   save_month(x, path, root)
   check_month(read_month(path), as.Date("2026-01-01"))
 }
+# Test both parent layouts without the network or an API key.
+stopifnot(download_source == "zip")
+line <- strrep(" ", 889)
+substr(line, 1, 21) <- "000000000000123012010"
+substr(line, 71, 75) <- "00123"
+substr(line, 122, 123) <- "35"
+substr(line, 129, 130) <- "02"
+substr(line, 147, 148) <- "03"
+substr(line, 180, 181) <- "01"
+substr(line, 613, 622) <- "0000012345"
+substr(line, 846, 855) <- "0012345678"
+substr(line, 886, 889) <- "0102"
+jan <- as.Date("2010-01-01")
+x <- parse_cps_records(line, jan)
+stopifnot(x$SourceFile == "jan10pub.zip", x$hrhhid == "000000000000123",
+          x$hrhhid2 == "00123", x$prtage == 35, x$pesex == 2, x$pemlr == 1,
+          x$pulineno == 3, x$pwsswgt == 1.2345, x$pwcmpwgt == 1234.5678,
+          x$pepar1 == 1, x$pepar2 == 2,
+          fails(parse_cps_records(substr(line, 1, 888), jan)),
+          fails(parse_cps_records(line, as.Date("2010-02-01"))))
+substr(line, 16, 21) <- "112026"
+nov <- as.Date("2026-11-01")
+stopifnot(parse_cps_records(line, nov)$SourceFile == "nov26pub.zip")
+if (nzchar(Sys.which("zip"))) {
+  txt <- file.path(root, "nov26pub.dat")
+  archive <- file.path(root, "nov26pub.zip")
+  writeLines(rep(line, 50000L), txt)
+  stopifnot(utils::zip(archive, txt, flags = "-jq") == 0L)
+  decoded <- read_cps_zip(archive, nov)
+  stopifnot(nrow(decoded) == 50000L, all(decoded$pepar2 == 2))
+}
 unlink(root, recursive = TRUE)
 message("CPS offline checks passed")
