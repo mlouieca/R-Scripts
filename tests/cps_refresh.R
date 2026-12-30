@@ -8,7 +8,7 @@ fixture <- function(d) {
   data.frame(ReferenceMonth = d, hryear4 = year(d), hrmonth = month(d),
              hrhhid = "01", hrhhid2 = "02", pulineno = 1:6,
              prtage = c(32, 30, 3, 36, 38, 50), pesex = c(1,2,1,1,2,2),
-             pemlr = c(1,3,-1,5,2,1), pwcmpwgt = c(1+revision,rep(1,5)),
+             pemlr = c(1,3,-1,1,2,1), pwcmpwgt = c(1+revision,rep(1,5)),
              pepar1 = c(-1,-1,1,-1,-1,-1), pepar2 = c(-1,-1,2,-1,-1,-1))
 }
 run <- function(mode, fetch = fixture, last = "2026-01-01") {
@@ -29,7 +29,7 @@ revision <- 1
 z <- run("custom")
 stopifnot(identical(calls, "2025-09-01"), nrow(z$revisions) > 0,
           all(z$revisions$ReferenceMonth == as.Date("2025-09-01")),
-          any(list.files(file.path(root, "Archive"), recursive = TRUE, pattern = "rds$")))
+          0 < length(list.files(file.path(root, "Archive"), recursive = TRUE, pattern = "rds$")))
 run("full")
 stopifnot(length(calls) == 4)
 run("missing")
