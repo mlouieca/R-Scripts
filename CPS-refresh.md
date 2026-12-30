@@ -10,13 +10,15 @@ The optional `download_source <- "api"` requests selected fields instead and req
 
 ## January 2027
 
-1. Wait until December 2026 Basic Monthly records are available through Census. Source the whole script. The default rolling mode builds all missing months back to January 2010. With the existing cache through November 2026, rolling fetches October through December. Use custom with the supplied dates to refresh all of 2026.
-2. Check the latest CSV under Logs. October 2025 is marked Not collected. Expect 203 available months through December 2026, with 1,218 rows per age band and 72 rows for 2026. If a download fails, valid months remain cached. Correct the problem and rerun the same mode. A missing December prevents publication.
+1. Source the whole script at any time. If December has not been posted, the run ends in November and reports the detected month. The default rolling mode builds all missing months back to January 2010. Once December is posted, rolling fetches October through December. Use custom with the supplied dates to refresh all of 2026.
+2. Check the latest CSV under Logs. October 2025 is marked Not collected. Expect 203 available months through December 2026, with 1,218 rows per age band and 72 rows for 2026. If a download fails, valid months remain cached. Correct the problem and rerun the same mode. An explicit custom range ending in December waits for December availability by stopping before downloads if it is too early.
 3. In Power BI, edit the Source step of CPS Monthly Labour Summary once to point to the absolute location of `~/CPS_Output/Processed/CPS_Monthly_Labour_Summary.csv`. Keep UTF-8 and the 16 columns. Refresh and verify the last month. The separate _25_44 file uses the same columns for a narrower age group. Do not append it to the primary table.
 
 ## Subsequent runs
 
-Edit refresh_mode and Source again. The end date defaults to the last completed calendar month.
+Edit refresh_mode and Source again. Leave `end_month <- NULL` for automatic selection. Each online ZIP run checks the Census directory for the latest completed month with a matching public ZIP. If needed it checks the preceding year. Rolling windows end at the detected month. An unpublished trailing month is excluded. Missing interior months still block publication, except October 2025.
+
+A network failure or unexpected listing stops the refresh. An empty or missing new-year directory permits a previous-year lookup. Existing published months cannot be dropped. A listed ZIP must still pass all download and validation checks. Set an explicit date such as `end_month <- as.Date("2026-12-01")` to bypass listing detection and require that endpoint. API mode retains the calendar cutoff.
 
 | Mode | What is downloaded |
 | --- | --- |
@@ -24,7 +26,7 @@ Edit refresh_mode and Source again. The end date defaults to the last completed 
 | missing | Missing months only |
 | custom | Inclusive custom_start to custom_end plus missing months |
 | full | All available months in the configured history |
-| local | Nothing. Set end_month to the latest cached month. No key required. |
+| local | Nothing. Automatically uses the latest cached month. No key required. |
 
 All modes recalculate both age bands. A smaller date range cannot overwrite a longer published series. For a separate historical experiment use another output_folder. Raw contains the selected survey fields by month. Existing files retain their format. Install arrow to reuse Parquet. If a cache file is unreadable, refresh that month with custom. After a crash, remove .refresh-lock only after confirming no refresh is running.
 

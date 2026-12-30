@@ -49,6 +49,45 @@ if (requireNamespace("arrow", quietly = TRUE)) {
   save_month(x, path, root)
   check_month(read_month(path), as.Date("2026-01-01"))
 }
+# Publication dates are determined from actual file links, never listing order.
+listing <- paste('<a href="nov26pub.zip">Nov</a>', "<a href='jan26pub.zip'>Jan</a>",
+                 '<a href="dec26pub.zip.bak">backup</a>', '<a href="nov26pub.csv">CSV</a>',
+                 '<a href="/dir/oct26pub.zip?download=1">Oct</a>')
+available <- parse_cps_index(listing)
+old <- as.Date("2010-01-01")
+early <- as.Date("2026-12-01")
+stopifnot(setequal(available, c("jan26pub.zip", "oct26pub.zip", "nov26pub.zip")),
+          latest_cps_zip(old, early, function(y) available) == as.Date("2026-11-01"),
+          latest_cps_zip(old, early, function(y) c(available, "dec26pub.zip")) == early,
+          latest_cps_zip(old, as.Date("2027-01-01"), function(y) {
+            if (y == "2027") character() else "dec26pub.zip"
+          }) == early,
+          latest_cps_zip(old, as.Date("2025-10-01"), function(y) {
+            c("oct25pub.zip", "sep25pub.zip", "nov25pub.zip")
+          }) == as.Date("2025-09-01"),
+          fails(parse_cps_index("<html>Service unavailable</html>")),
+          fails(latest_cps_zip(old, early, function(y) character())),
+          fails(latest_cps_zip(old, early, function(y) stop("timeout"))))
+# Simulate February before the January archive appears, then after it appears.
+sandbox <- tempfile()
+auto <- function(index, mode = "rolling") {
+  calls <<- character()
+  run_cps(sandbox, mode, first = "2025-09-01", last = NULL, storage = "rds",
+          fetch = fixture, list_year = index, today = "2026-02-04")
+}
+idx <- function(y) if (y == "2026") character() else "dec25pub.zip"
+early_run <- auto(idx)
+stopifnot(identical(calls, c("2025-09-01", "2025-11-01", "2025-12-01")))
+new_run <- auto(function(y) "jan26pub.zip")
+stopifnot(identical(calls, c("2025-11-01", "2025-12-01", "2026-01-01")))
+offline <- auto(function(y) stop("network forbidden"), "local")
+stopifnot(!length(calls), identical(offline$summary, new_run$summary))
+saved <- list.files(file.path(sandbox, "Processed"), full.names = TRUE)
+hashes <- tools::md5sum(saved)
+stopifnot(fails(auto(function(y) stop("offline"))), !length(calls),
+          fails(auto(idx, "missing")), identical(hashes, tools::md5sum(saved)))
+unlink(sandbox, recursive = TRUE)
+
 # Test both parent layouts without the network or an API key.
 stopifnot(download_source == "zip")
 line <- strrep(" ", 889)

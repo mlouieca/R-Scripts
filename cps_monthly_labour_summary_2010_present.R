@@ -56,8 +56,8 @@ refresh_months <- 3L
 custom_start <- "2026-01-01"
 custom_end <- "2026-12-01"
 start_month <- as.Date("2010-01-01")
-end_month <- floor_date(Sys.Date(), "month") %m-% months(1)
-# For offline analysis, set end_month to the last cached month.
+# NULL detects the latest published ZIP on each run. A Date pins an exact endpoint.
+end_month <- NULL
 # Install arrow for Parquet. Base R compressed RDS also works without arrow.
 cache_format <- "auto" # auto, parquet, rds
 known_gaps <- as.Date("2025-10-01") # No CPS collection during shutdown.
@@ -131,10 +131,56 @@ read_cps_zip <- function(path, d) {
   parse_cps_records(lines, d)
 }
 
+# Find the most recent published month without downloading the survey itself.
+cps_directory <- function(year_text) {
+  paste0("https://www2.census.gov/programs-surveys/cps/datasets/", year_text, "/basic/")
+}
+
+list_cps_zips <- function(year_text) {
+  response <- request(cps_directory(year_text)) |>
+    req_timeout(30) |>
+    req_error(is_error = function(resp) resp_status(resp) >= 400 && resp_status(resp) != 404) |>
+    with_cps_retries() |>
+    req_perform()
+  # A new year's directory may not exist yet. Other HTTP failures must stop the run.
+  if (resp_status(response) == 404L) return(character())
+  parse_cps_index(resp_body_string(response))
+}
+
+parse_cps_index <- function(html) {
+  pattern <- "(?i)\\bhref\\s*=\\s*['\"](?:[^'\"?#]*/)?[a-z]{3}[0-9]{2}pub\\.zip(?:[?#][^'\"]*)?['\"]"
+  links <- regmatches(html, gregexpr(pattern, html, perl = TRUE))[[1]]
+  if (!length(links)) {
+    if (grepl("Index of /programs-surveys/cps/datasets/[0-9]{4}/basic", html,
+              ignore.case = TRUE)) return(character())
+    stop("Unrecognized Census directory response. No data were refreshed.")
+  }
+  unique(tolower(basename(sub("[?#'\"].*$", "", sub("^[^'\"]*['\"]", "", links)))))
+}
+
+latest_cps_zip <- function(first, ceiling_month, list_year = list_cps_zips) {
+  if (first > ceiling_month) stop("No completed month in the requested period.")
+  dates <- seq(first, ceiling_month, by = "month")
+  dates <- dates[!dates %in% known_gaps]
+  # Check the previous year too when the new year has no published ZIP.
+  for (yr in head(rev(unique(format(dates, "%Y"))), 2L)) {
+    candidates <- dates[format(dates, "%Y") == yr]
+    available <- candidates[cps_zip_name(candidates) %in% list_year(yr)]
+    if (length(available)) return(max(available))
+  }
+  stop("No recent CPS monthly ZIP found. Check the Census directory. Outputs preserved.")
+}
+
+latest_cached_month <- function(root) {
+  files <- list.files(file.path(root, "Raw"),
+                      pattern = "^[0-9]{4}-(0[1-9]|1[0-2])\\.(rds|parquet)$")
+  if (!length(files)) stop("No local CPS months found. Run an online refresh first.")
+  as.Date(paste0(max(substr(files, 1, 7)), "-01"))
+}
+
 get_cps_zip <- function(reference_month) {
   d <- as.Date(reference_month)
-  url <- paste0("https://www2.census.gov/programs-surveys/cps/datasets/",
-                format(d, "%Y"), "/basic/", cps_zip_name(d))
+  url <- paste0(cps_directory(format(d, "%Y")), cps_zip_name(d))
   archive <- tempfile(fileext = ".zip")
   on.exit(unlink(archive))
   request(url) |>
@@ -700,20 +746,35 @@ changes <- function(current, path, band) {
 run_cps <- function(root = output_folder, mode = refresh_mode,
                     first = start_month, last = end_month, window = refresh_months,
                     from = custom_start, to = custom_end, storage = cache_format,
-                    fetch = NULL, source_type = download_source) {
+                    fetch = NULL, source_type = download_source,
+                    list_year = list_cps_zips, today = Sys.Date()) {
   source_type <- match.arg(source_type, c("zip", "api"))
   if (is.null(fetch)) fetch <- switch(source_type, zip = get_cps_zip, api = get_cps_api)
   census_api_key <- if (identical(fetch, get_cps_api)) Sys.getenv("CENSUS_API_KEY") else ""
   mode <- match.arg(mode, c("rolling", "missing", "custom", "full", "local"))
   storage <- match.arg(storage, c("auto", "parquet", "rds"))
   first <- as.Date(first)
+  if (is.null(last)) {
+    limit <- floor_date(as.Date(today), "month") %m-% months(1)
+    if (mode == "local") {
+      last <- latest_cached_month(root)
+    } else if (source_type == "zip") {
+      last <- latest_cps_zip(first, limit, list_year)
+      message("Latest published CPS ZIP: ", format(last, "%Y-%m"),
+              if (last < limit) " (newer month not listed yet)" else "")
+    } else {
+      last <- limit
+    }
+  }
   last <- as.Date(last)
   stopifnot(first <= last, day(first) == 1, day(last) == 1,
             window >= 1, window == as.integer(window))
   if (mode == "custom") {
     from <- floor_date(as.Date(from), "month")
     to <- floor_date(as.Date(to), "month")
-    stopifnot(first <= from, from <= to, to <= last)
+    if (to > last) stop("Custom range ends after the last available month (",
+                        format(last, "%Y-%m"), "). No partial custom refresh performed.")
+    stopifnot(first <= from, from <= to)
   }
 
   if (mode != "local" && identical(fetch, get_cps_api) && !nzchar(census_api_key)) {
@@ -804,7 +865,8 @@ run_cps <- function(root = output_folder, mode = refresh_mode,
   }
   # Publish the primary dashboard last.
   for (j in 2:1) replace_checked(staged[j], paths[j], archive)
-  message("Published ", sum(required), " months. Changed values: ", nrow(report),
+  message("Published ", sum(required), " months through ", format(last, "%Y-%m"),
+          ". Changed values: ", nrow(report),
           "\nDashboard: ", paths[1], "\nLog: ", log_path)
   invisible(list(summary = data[[1]], younger = data[[2]], revisions = report, log = log_path))
 }
