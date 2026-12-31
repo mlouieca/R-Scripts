@@ -157,7 +157,20 @@ read_cps_zip <- function(path, d) {
   if (length(index) != 1L) stop("Expected one full monthly survey in the Census ZIP.")
   conn <- unz(path, entries$Name[index], open = "rb")
   on.exit(close(conn))
-  lines <- readLines(conn, warn = FALSE)
+  # R 4.4 on Windows may seek while reading CRLF lines. An unz connection
+  # cannot seek. Stream to a private temporary file with a generated name.
+  tmp <- tempfile("cps-", fileext = ".dat")
+  on.exit(unlink(tmp), add = TRUE)
+  dest <- file(tmp, "wb")
+  tryCatch({
+    repeat {
+      chunk <- readBin(conn, "raw", n = 1048576L)
+      if (!length(chunk)) break
+      writeBin(chunk, dest)
+    }
+  }, finally = close(dest))
+  if (file.size(tmp) != entries$Length[index]) stop("Incomplete Census ZIP.")
+  lines <- readLines(tmp, warn = FALSE)
   bytes <- sum(nchar(lines, type = "bytes"))
   separators <- entries$Length[index] - bytes
   if (length(lines) < 50000L || separators < length(lines) - 1L ||
