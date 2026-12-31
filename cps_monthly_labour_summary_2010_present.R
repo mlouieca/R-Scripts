@@ -34,6 +34,18 @@
 #   "tibble"
 # ))
 
+# Keep standalone downloads usable without sourcing another file.
+if (getRversion() < "4.2.0") stop("Use R 4.2 or newer.")
+required_packages <- c("httr2", "jsonlite", "dplyr", "tidyr", "lubridate", "tibble")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages)) {
+  stop("Missing or unloadable packages: ", paste(missing_packages, collapse = ", "),
+       "\nRun R Package Setup - Quants Mini.R, then restart R and retry.",
+       "\nLibraries: ", paste(.libPaths(), collapse = ", "), call. = FALSE)
+}
+
 library(httr2)
 library(jsonlite)
 library(dplyr)
@@ -56,7 +68,7 @@ cps_script_dir <- function() {
     path <- frame[['ofile']]
     if (is.character(path) && length(path) == 1L && nzchar(path)) {
       if (!is.null(frame[['owd']])) return(getwd()) # source(..., chdir = TRUE)
-      return(dirname(normalizePath(path, mustWork = TRUE)))
+      return(dirname(normalizePath(path, winslash = "/", mustWork = TRUE)))
     }
   }
   args <- grep("^--file=", commandArgs(), value = TRUE)
@@ -64,7 +76,7 @@ cps_script_dir <- function() {
     path <- sub("^--file=", "", args[1])
     # Rscript on Unix encodes spaces in commandArgs().
     if (!file.exists(path)) path <- gsub("~+~", " ", path, fixed = TRUE)
-    return(dirname(normalizePath(path, mustWork = TRUE)))
+    return(dirname(normalizePath(path, winslash = "/", mustWork = TRUE)))
   }
   stop("Save and Source the whole CPS script or set CPS_OUTPUT_DIR.")
 }
@@ -776,6 +788,9 @@ run_cps <- function(root = output_folder, mode = refresh_mode,
   mode <- match.arg(mode, c("rolling", "missing", "custom", "full", "local"))
   storage <- match.arg(storage, c("auto", "parquet", "rds"))
   first <- as.Date(first)
+  if (!dir.exists(root) && !dir.create(root, recursive = TRUE, showWarnings = FALSE))
+    stop("Cannot create CPS output folder: ", root)
+  if (file.access(root, 2) != 0) stop("Cannot write to CPS output folder: ", root)
   if (is.null(last)) {
     limit <- floor_date(as.Date(today), "month") %m-% months(1)
     if (mode == "local") {
@@ -806,7 +821,9 @@ run_cps <- function(root = output_folder, mode = refresh_mode,
     stop("Install arrow or select auto storage.")
   }
   for (folder in c("Raw", "Processed", "Archive", "Logs", "Revisions")) {
-    dir.create(file.path(root, folder), recursive = TRUE, showWarnings = FALSE)
+    path <- file.path(root, folder)
+    dir.create(path, recursive = TRUE, showWarnings = FALSE)
+    if (!dir.exists(path) || file.access(path, 2) != 0) stop("Cannot write to ", path)
   }
   lock <- file.path(root, ".refresh-lock")
   if (!dir.create(lock, showWarnings = FALSE)) stop("Refresh locked. Check for another run.")

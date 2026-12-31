@@ -17,6 +17,8 @@ mini_packages <- c(
   "tibble",
   "readr",
   "readxl",
+  "openxlsx",
+  "zip",
   "janitor",
   "lubridate",
   "httr2",
@@ -41,4 +43,10 @@ if (length(missing_packages) > 0) {
   message("All mini setup packages are already installed.")
 }
 
-message("Mini package setup complete.")
+unavailable <- mini_packages[!vapply(mini_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(unavailable)) {
+  stop("Packages missing or unable to load: ", paste(unavailable, collapse = ", "),
+       "\nCheck installation warnings, library permissions and dependencies. Libraries: ",
+       paste(.libPaths(), collapse = ", "), call. = FALSE)
+}
+message("Verified ", length(mini_packages), " packages.")

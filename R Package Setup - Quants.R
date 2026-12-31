@@ -175,4 +175,10 @@ if (length(missing_packages) > 0) {
 #   checkBuilt = TRUE
 # )
 
-message("Package setup complete.")
+unavailable <- all_packages[!vapply(all_packages, requireNamespace, logical(1), quietly = TRUE)]
+if (length(unavailable)) {
+  stop("Packages missing or unable to load: ", paste(unavailable, collapse = ", "),
+       "\nCheck installation warnings, library permissions and dependencies. Libraries: ",
+       paste(.libPaths(), collapse = ", "), call. = FALSE)
+}
+message("Verified ", length(all_packages), " packages.")
