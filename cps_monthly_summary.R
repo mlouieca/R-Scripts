@@ -1,3 +1,16 @@
+# Legacy API backfill. Prefer cps_monthly_labour_summary_2010_present.R for new runs.
+# Keep standalone downloads usable without sourcing another file.
+if (getRversion() < "4.2.0") stop("Use R 4.2 or newer.")
+required_packages <- c("httr2", "jsonlite", "dplyr", "tidyr", "lubridate")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages)) {
+  stop("Missing or unloadable packages: ", paste(missing_packages, collapse = ", "),
+       "\nRun R Package Setup - Quants Mini.R, then restart R and retry.",
+       "\nLibraries: ", paste(.libPaths(), collapse = ", "), call. = FALSE)
+}
+
 library(httr2)
 library(jsonlite)
 library(dplyr)
@@ -23,7 +36,7 @@ get_cps_month <- function(reference_month, api_key = census_api_key) {
   reference_month <- as.Date(reference_month)
   
   year_text <- format(reference_month, "%Y")
-  month_text <- tolower(format(reference_month, "%b"))
+  month_text <- tolower(month.abb[as.integer(format(reference_month, "%m"))])
   
   base_url <- paste0(
     "https://api.census.gov/data/",
@@ -411,6 +424,9 @@ build_cps_summary_range <- function(
     by = "month"
   )
   
+  # No CPS collection in October 2025.
+  month_list <- month_list[month_list != as.Date("2025-10-01")]
+  if (!length(month_list)) stop("No collected months requested.")
   monthly_results <- vector(
     mode = "list",
     length = length(month_list)
@@ -463,6 +479,9 @@ build_cps_summary_range <- function(
   ) |>
     arrange(ReferenceMonth)
   
+  failed <- load_log$ReferenceMonth[load_log$Status != "Loaded"]
+  if (length(failed)) stop("Incomplete CPS refresh. Exports preserved. Failed months: ",
+                           paste(format(failed, "%Y-%m"), collapse = ", "))
   successful_summaries <- monthly_results |>
     lapply(function(x) x$Data) |>
     Filter(Negate(is.null), x = _)
@@ -517,13 +536,13 @@ export_cps_results <- function(
   write.csv(
     result$SummaryData,
     summary_file,
-    row.names = FALSE
+    fileEncoding = "UTF-8", row.names = FALSE
   )
   
   write.csv(
     result$LoadLog,
     log_file,
-    row.names = FALSE
+    fileEncoding = "UTF-8", row.names = FALSE
   )
   
   message("Summary export: ", summary_file)
@@ -559,7 +578,7 @@ process_cps_month_safely <- function(
       list(
         Status = "Failed",
         ReferenceMonth = as.Date(reference_month),
-        ErrorMessage = conditionMessage(e),
+        ErrorMessage = gsub(api_key, "[hidden]", conditionMessage(e), fixed = TRUE),
         Data = NULL
       )
     }
@@ -586,10 +605,11 @@ all_history_result <- build_cps_summary_range(
 
 export_cps_results(
   result = all_history_result,
-  output_folder = "~/CPS_Output",
+  output_folder = Sys.getenv("CPS_OUTPUT_DIR", "~/CPS_Output"),
   output_label = output_label
 )
 
-View(all_history_result$SummaryData)
-
-View(all_history_result$LoadLog)
+if (interactive()) {
+  View(all_history_result$SummaryData)
+  View(all_history_result$LoadLog)
+}

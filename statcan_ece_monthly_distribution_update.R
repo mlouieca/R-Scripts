@@ -1,3 +1,15 @@
+# Keep standalone downloads usable without sourcing another file.
+if (getRversion() < "4.2.0") stop("Use R 4.2 or newer.")
+required_packages <- c("readxl", "readr", "dplyr", "purrr", "stringr", "lubridate", "tibble")
+missing_packages <- required_packages[
+  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
+]
+if (length(missing_packages)) {
+  stop("Missing or unloadable packages: ", paste(missing_packages, collapse = ", "),
+       "\nRun R Package Setup - Quants Mini.R, then restart R and retry.",
+       "\nLibraries: ", paste(.libPaths(), collapse = ", "), call. = FALSE)
+}
+
 library(readxl)
 library(readr)
 library(dplyr)
@@ -31,12 +43,21 @@ env_flag <- function(name, default = FALSE) {
 }
 
 current_script_path <- function() {
+  for (frame in rev(sys.frames())) {
+    path <- frame[["ofile"]]
+    if (is.character(path) && length(path) == 1L && nzchar(path)) {
+      if (!is.null(frame[["owd"]])) return(file.path(getwd(), basename(path)))
+      return(normalizePath(path, mustWork = TRUE))
+    }
+  }
   command_args <- commandArgs(trailingOnly = FALSE)
   file_arg <- "--file="
   file_match <- command_args[str_starts(command_args, file_arg)]
 
   if (length(file_match) > 0) {
-    return(normalizePath(str_remove(file_match[1], file_arg), mustWork = FALSE))
+    path <- str_remove(file_match[1], file_arg)
+    if (!file.exists(path)) path <- gsub("~+~", " ", path, fixed = TRUE)
+    return(normalizePath(path, mustWork = TRUE))
   }
 
   if (requireNamespace("rstudioapi", quietly = TRUE) &&
@@ -45,12 +66,6 @@ current_script_path <- function() {
 
     if (!is.null(active_document) && active_document != "") {
       return(normalizePath(active_document, mustWork = FALSE))
-    }
-  }
-
-  for (frame in rev(sys.frames())) {
-    if (!is.null(frame$ofile)) {
-      return(normalizePath(frame$ofile, mustWork = FALSE))
     }
   }
 
@@ -89,36 +104,8 @@ backup_folder <- env_value(
 
 backup_existing_file <- env_flag("ECE_BACKUP_EXISTING_FILE", TRUE)
 
-required_packages <- c(
-  "readxl",
-  "readr",
-  "dplyr",
-  "purrr",
-  "stringr",
-  "lubridate",
-  "tibble"
-)
 
 combined_noc_occupation <- "Combined NOCs: 42202 Early childhood educators and assistants; 44100 Home child care providers"
-
-# ---------------------------------------------------
-# Package check
-# ---------------------------------------------------
-
-missing_packages <- required_packages[
-  !vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)
-]
-
-if (length(missing_packages) > 0) {
-  stop(
-    "Install the missing packages before running this script: ",
-    paste(missing_packages, collapse = ", "),
-    "\nRun: install.packages(c(",
-    paste(sprintf('"%s"', missing_packages), collapse = ", "),
-    "))",
-    call. = FALSE
-  )
-}
 
 # ---------------------------------------------------
 # Helpers
@@ -398,7 +385,10 @@ read_monthly_distribution <- function(workbook_path) {
 
 read_existing_history <- function(csv_path) {
   if (!file.exists(csv_path)) {
-    return(select_output_columns(tibble()))
+    if (!env_flag("ECE_INITIALIZE_HISTORY", FALSE))
+      stop("Missing ECE history: ", csv_path,
+           ". Restore the baseline or set ECE_INITIALIZE_HISTORY=true for a deliberate rebuild.")
+    return(tibble())
   }
 
   read_csv(
@@ -643,10 +633,20 @@ write_normalized_power_bi_csvs <- function(data, combined_path, readme_path) {
   ) |>
     mutate(path = file.path(output_directory, filename))
 
-  write_excel_csv(normalized, combined_path, na = "")
+  targets <- c(table_outputs$path, readme_path, combined_path)
+  staged <- vapply(targets, function(x) tempfile(".ece-", dirname(x)), character(1))
+  on.exit(unlink(staged), add = TRUE)
+  write_excel_csv(normalized, staged[5], na = "")
+  verify <- function(path, expected) {
+    actual <- read_csv(path, col_types = cols(.default = col_character()), show_col_types = FALSE)
+    if (!identical(names(actual), names(expected)) || nrow(actual) != nrow(expected) ||
+        !identical(actual$source_table, expected$source_table))
+      stop("CSV schema, row count or table membership mismatch.")
+  }
+  verify(staged[5], normalized)
 
   pwalk(
-    table_outputs,
+    mutate(table_outputs, path = unname(staged[1:3])),
     function(source_table, filename, path) {
       normalized |>
         filter(.data$source_table == .env$source_table) |>
@@ -673,7 +673,11 @@ write_normalized_power_bi_csvs <- function(data, combined_path, readme_path) {
     paste0("- ", names(normalized))
   )
 
-  write_lines(readme_lines, readme_path)
+  for (i in 1:3) {
+    verify(staged[i], normalized[normalized$source_table == table_outputs$source_table[i], ])
+  }
+  write_lines(readme_lines, staged[4])
+  publish_checked(staged, targets)
 
   list(
     combined_path = combined_path,
@@ -685,6 +689,58 @@ write_normalized_power_bi_csvs <- function(data, combined_path, readme_path) {
   )
 }
 
+# Stage beside each destination so renames stay on one filesystem.
+publish_checked <- function(staged, targets) {
+  stopifnot(length(staged) == length(targets), all(file.exists(staged)),
+            all(file.size(staged) > 0), !anyDuplicated(targets), !any(dir.exists(targets)))
+  previous <- vapply(targets, function(x) tempfile(".previous-", dirname(x)), character(1))
+  installed <- saved <- rep(FALSE, length(targets))
+  done <- FALSE
+  on.exit({
+    if (done) {
+      unlink(previous[saved])
+    } else {
+      for (i in rev(seq_along(targets))) {
+        if (installed[i]) unlink(targets[i])
+        if (saved[i] && !file.rename(previous[i], targets[i]))
+          warning("Restore original manually from ", previous[i])
+      }
+    }
+  })
+  for (i in seq_along(targets)) {
+    if (file.exists(targets[i])) {
+      if (!file.rename(targets[i], previous[i])) stop("Cannot move existing file: ", targets[i])
+      saved[i] <- TRUE
+    }
+    if (!file.rename(staged[i], targets[i])) stop("Cannot publish ", targets[i])
+    installed[i] <- TRUE
+  }
+  done <- TRUE
+}
+
+validate_ece <- function(data) {
+  if (!nrow(data) || !setequal(unique(data$source_table), paste("Table", 1:3)))
+    stop("Expected nonempty ECE Tables 1, 2 and 3.")
+  p <- data$reference_period
+  if (anyNA(p) || any(p %% 100 < 1 | p %% 100 > 12 | p < 190001 | p > 999912))
+    stop("Invalid ECE reference period.")
+  for (key in c("province", "occupation_5_digit_noc", "variable")) {
+    if (anyNA(data[[key]]) || any(!nzchar(trimws(data[[key]])))) stop("Missing ECE key: ", key)
+  }
+  invisible(TRUE)
+}
+
+check_history <- function(history, incoming, updated) {
+  validate_ece(incoming)
+  validate_ece(updated)
+  if (nrow(updated) < nrow(history)) stop("Unexpected loss of historical rows.")
+  for (id in unique(updated$source_table)) {
+    periods <- sort(unique(updated$reference_period[updated$source_table == id]))
+    if (any(diff(periods %/% 100 * 12 + periods %% 100) > 1))
+      warning("Check gaps in ", id, " reference periods.")
+  }
+}
+
 backup_file <- function(file_path, backup_directory = dirname(file_path)) {
   if (!file.exists(file_path)) {
     return(invisible(NULL))
@@ -692,13 +748,15 @@ backup_file <- function(file_path, backup_directory = dirname(file_path)) {
 
   dir.create(backup_directory, recursive = TRUE, showWarnings = FALSE)
 
-  timestamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
+  timestamp <- paste(format(Sys.time(), "%Y%m%d_%H%M%OS6"), Sys.getpid(), sep = "-")
   backup_path <- file.path(
     backup_directory,
     paste0(tools::file_path_sans_ext(basename(file_path)), " backup ", timestamp, ".csv")
   )
 
-  file.copy(file_path, backup_path, overwrite = FALSE)
+  if (!file.copy(file_path, backup_path, overwrite = FALSE) ||
+      !isTRUE(tools::md5sum(file_path) == tools::md5sum(backup_path)))
+    stop("Backup failed verification. History unchanged. Check ", backup_path)
   message("Backup created: ", backup_path)
 }
 
@@ -710,13 +768,19 @@ update_monthly_history <- function(
   backup_existing = TRUE
 ) {
   existing_history <- read_existing_history(baseline_combined_path)
-  monthly_distribution <- map_dfr(distribution_paths, read_monthly_distribution)
+  monthly_distribution <- map_dfr(distribution_paths, function(path) {
+    rows <- read_monthly_distribution(path)
+    validate_ece(rows)
+    rows
+  })
 
   # Re-running the script will not duplicate existing data. Rows are unique at the
   # table, month, province, occupation, and variable grain; if a repeated row is
   # found, the last version read from the distribution workbooks is kept.
   updated_history <- bind_rows(existing_history, monthly_distribution) |>
     deduplicate_history()
+
+  check_history(existing_history, monthly_distribution, updated_history)
 
   if (backup_existing && file.exists(baseline_combined_path)) {
     backup_file(baseline_combined_path, backup_directory)
@@ -751,6 +815,7 @@ update_monthly_history <- function(
 # Run
 # ---------------------------------------------------
 
+if (isTRUE(getOption("ece.autorun", TRUE))) {
 monthly_distribution_paths <- find_distribution_files(
   folder = distribution_folder,
   pattern = distribution_file_pattern
@@ -801,3 +866,4 @@ message(
   "Reference periods loaded from workbook: ",
   paste(result$reference_periods_added, collapse = ", ")
 )
+}
